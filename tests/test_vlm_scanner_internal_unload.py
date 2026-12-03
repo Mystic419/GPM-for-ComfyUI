@@ -43,12 +43,71 @@ def test_internal_nodes_hide_lifecycle_controls():
     assert "timeout_seconds" not in adv_inputs
 
 
+def test_worker_cleanup_terminates_when_kill_fails():
+    scanner_mod = _load_module("gpm_vlm_scanner_internal_node")
+    calls = []
+
+    class Worker:
+        def poll(self):
+            return None
+
+        def kill(self):
+            raise OSError("kill failed")
+
+        def terminate(self):
+            calls.append("terminate")
+
+        def wait(self, timeout=None):
+            calls.append("wait")
+
+    scanner_mod._stop_worker_process(Worker())
+    assert calls == ["terminate", "wait"]
+
+
+def test_worker_launch_failure_reports_original_error(monkeypatch):
+    scanner_mod = _load_module("gpm_vlm_scanner_internal_node")
+
+    def fail_to_launch(*args, **kwargs):
+        raise OSError("launch denied")
+
+    monkeypatch.setattr(scanner_mod.subprocess, "Popen", fail_to_launch)
+    result = scanner_mod._run_internal_scan_subprocess(request={"preset_id": "test"})
+    assert result["ok"] is False
+    assert "launch denied" in result["error"]
+
+
 def test_basic_internal_scanner_offers_all_builtin_prompt_families_by_readable_name():
     scanner_mod = _load_module("gpm_vlm_scanner_internal_node")
     prompt_choices = scanner_mod.GPMVLMScannerInternal.INPUT_TYPES()["required"]["prompt_preset"][0]
     assert "SDXL" in prompt_choices
     assert "Pony" in prompt_choices
     assert "Natural Language" in prompt_choices
+
+
+def test_internal_scanners_are_output_nodes_for_group_queueing():
+    scanner_mod = _load_module("gpm_vlm_scanner_internal_node")
+    assert scanner_mod.GPMVLMScannerInternal.OUTPUT_NODE is True
+    assert scanner_mod.GPMVLMScannerInternalAdvanced.OUTPUT_NODE is True
+
+
+def test_basic_scanner_resolves_visible_natural_preset_name_despite_sdxl_fallback():
+    scanner_mod = _load_module("gpm_vlm_scanner_internal_node")
+    natural_id = "user-natural-main"
+    original_pairs = scanner_mod._preset_choice_pairs_for_family
+
+    def fake_pairs(family=None):
+        if family == "sdxl":
+            return [("builtin-sdxl", "SDXL")]
+        return [
+            ("builtin-sdxl", "SDXL"),
+            (natural_id, "NL-main"),
+        ]
+
+    scanner_mod._preset_choice_pairs_for_family = fake_pairs
+    try:
+        assert scanner_mod._preset_id_from_choice("NL-main", "sdxl") == natural_id
+    finally:
+        scanner_mod._preset_choice_pairs_for_family = original_pairs
 
 
 def test_advanced_node_hardcodes_subprocess_unload_and_keep_loaded():
@@ -495,6 +554,93 @@ def test_subprocess_scan_defers_stalled_candidate_and_continues_remaining_images
     assert [request["skip_first_eligible"] for request in requests] == [0, 1]
     assert summary["processed"] == 2
     assert summary["deferred_timeout_candidates"] == 1
+
+
+def test_stalled_worker_preserves_completed_failures_and_skips_across_restart(monkeypatch):
+    scanner = _load_module("gpm_vlm_scanner_internal_node")
+    requests = []
+
+    def fake_worker(*, request, timeout_seconds):
+        requests.append(dict(request))
+        if len(requests) == 1:
+            return {"ok": False, "worker_stalled": True, "worker_progress_seen": True,
+                    "progress_events": [
+                        {"kind": "processed", "path": "a"},
+                        {"kind": "failed", "path": "b", "detail": "bad JSON"},
+                        {"kind": "skipped", "path": "c", "detail": "already populated"},
+                        {"kind": "started", "path": "d"}]}
+        assert set(request["resume_excluded_paths"]) == {"a", "b", "c", "d"}
+        assert request["skip_first_eligible"] == 0
+        return {"ok": True, "total_found": 5, "processed": 1, "failed": 0, "skipped": 0,
+                "batch_candidates_started": 1, "batch_has_more": False,
+                "progress_events": [{"kind": "started", "path": "e"}, {"kind": "processed", "path": "e"}]}
+
+    monkeypatch.setattr(scanner, "_run_internal_scan_subprocess", fake_worker)
+    monkeypatch.setattr(scanner, "resolve_model_and_mmproj_paths", lambda **kw: (Path("model"), Path("mmproj"), ""))
+    summary_json, status = scanner._run_internal_scan(
+        root_folder=".", preset_id="builtin-sdxl", overwrite_mode="OVERWRITE_FAMILY", scan_limit=0,
+        write_scan_report="OFF", preset_payload={"id": "builtin-sdxl", "family": "SDXL"},
+        model_name="model", mmproj_name="mmproj", timeout_seconds=180,
+        n_ctx=4096, n_gpu_layers=-1, temperature=0.2, top_p=0.95, max_tokens=512,
+        threads=0, batch_size=512, keep_model_loaded=True, unload_on_complete=True,
+        debug_mode=False, node_runtime_lifecycle_mode="test", execution_mode="subprocess")
+    summary = json.loads(summary_json)
+    assert (summary["total_found"], summary["processed"], summary["skipped"], summary["failed"]) == (5, 2, 2, 1)
+    assert summary["failures"] == [{"path": "b", "error": "bad JSON"}]
+    assert "Processed 2 | Skipped 2 | Failed 1" in status
+    assert "Deferred 1" in status
+
+
+def test_backend_journal_and_resume_exclusion_preserve_overwrite_results(tmp_path, monkeypatch):
+    backend = _load_module("gpm_vlm_backend")
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    first.write_bytes(b"image")
+    second.write_bytes(b"image")
+    first.with_suffix(".json").write_text('{"sdxl_person": "keep"}', encoding="utf-8")
+    journal = tmp_path / "progress.jsonl"
+
+    class Runtime:
+        def start(self): return True, ""
+        def stop(self): pass
+        def generate(self, path, preset): return "new person", "new scene", ""
+
+    monkeypatch.setattr(backend, "_build_runtime", lambda **kw: (Runtime(), ""))
+    result = backend.scan_images_with_preset(
+        str(tmp_path), {"id": "test", "name": "Test", "family": "SDXL"},
+        overwrite_mode="OVERWRITE_FAMILY", runtime_mode="internal", internal_model_name="model",
+        internal_mmproj_name="mmproj", resume_excluded_paths=[str(first)], progress_journal_path=str(journal))
+    assert result["processed"] == 1
+    assert json.loads(first.with_suffix(".json").read_text(encoding="utf-8"))["sdxl_person"] == "keep"
+    events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    assert [(e["kind"], e["path"]) for e in events] == [("started", str(second)), ("processed", str(second))]
+
+
+def test_recovery_does_not_exceed_scan_limit(monkeypatch):
+    scanner = _load_module("gpm_vlm_scanner_internal_node")
+    requests = []
+
+    def fake_worker(*, request, timeout_seconds):
+        requests.append(request)
+        if len(requests) == 1:
+            return {"ok": False, "worker_stalled": True, "worker_progress_seen": True,
+                    "progress_events": [{"kind": "started", "path": "a"},
+                                        {"kind": "processed", "path": "a"},
+                                        {"kind": "started", "path": "b"}]}
+        assert request["stop_before_next_candidate"] is True
+        return {"ok": True, "total_found": 4, "batch_candidates_started": 0,
+                "batch_has_more": True, "progress_events": []}
+
+    monkeypatch.setattr(scanner, "_run_internal_scan_subprocess", fake_worker)
+    monkeypatch.setattr(scanner, "resolve_model_and_mmproj_paths", lambda **kw: (Path("model"), Path("mmproj"), ""))
+    result, _ = scanner._run_internal_scan(
+        root_folder=".", preset_id="builtin-sdxl", overwrite_mode="SKIP_EXISTING", scan_limit=2,
+        write_scan_report="OFF", preset_payload={"id": "builtin-sdxl", "family": "SDXL"},
+        model_name="model", mmproj_name="mmproj", timeout_seconds=180,
+        n_ctx=4096, n_gpu_layers=-1, temperature=0.2, top_p=0.95, max_tokens=512,
+        threads=0, batch_size=512, keep_model_loaded=True, unload_on_complete=True,
+        debug_mode=False, node_runtime_lifecycle_mode="test", execution_mode="subprocess")
+    summary = json.loads(result)
+    assert summary["processed"] == 1 and summary["skipped"] == 1
 
 
 def test_backend_forces_release_when_internal_unload_on_complete_true():

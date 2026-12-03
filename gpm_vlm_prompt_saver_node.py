@@ -5,8 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from .gpm_vlm_prompt_node_utils import normalize_preset_payload
-from .gpm_vlm_prompt_choice_utils import preset_choice_labels
-from .gpm_vlm_prompt_presets import delete_user_preset, save_user_preset
+from .gpm_vlm_prompt_choice_utils import preset_choice_labels, preset_id_from_choice
+from .gpm_vlm_prompt_presets import delete_user_preset, get_preset_by_id, save_user_preset
 
 STATE_FILE_PATH = Path(__file__).with_name("gpm_vlm_prompt_saver_state.json")
 
@@ -190,9 +190,14 @@ class GPMVLMPromptSaverNode:
         try:
             if action_key == "LOAD FROM SOURCE":
                 if not isinstance(source_preset, dict):
-                    status = "Cannot load source: source_preset is missing."
-                    payload = {"ok": False, "error": "source_missing"}
-                    return _out(status, "", payload)
+                    selected = str(load_preset or "").strip()
+                    if not selected:
+                        status = "Cannot load source: connect a Loader or select a preset to load."
+                        return _out(status, "", {"ok": False, "error": "source_missing"})
+                    source_preset = get_preset_by_id(preset_id_from_choice(selected))
+                    if not isinstance(source_preset, dict):
+                        status = f"Cannot load source: preset '{selected}' was not found."
+                        return _out(status, "", {"ok": False, "error": "preset_not_found"})
                 bundle = load_source_into_saver_state(unique_id, source_preset)
                 if not bundle["ok"]:
                     status = str(bundle.get("status", "")).strip() or "Cannot load source: bundle is not ok."
@@ -266,6 +271,8 @@ class GPMVLMPromptSaverNode:
                 }
                 saved = save_user_preset(draft)
                 saved_id = str(saved.get("id", "")).strip()
+                saved_bundle = normalize_preset_payload(saved, ok=True)
+                _set_state(unique_id, _state_from_bundle(saved_bundle))
                 if loaded_id:
                     status = f"Saved new user preset '{saved_id}' from loaded source '{loaded_id}'."
                 else:
@@ -273,7 +280,14 @@ class GPMVLMPromptSaverNode:
                         f"Saved new user preset '{saved_id}' with default family 'sdxl' "
                         "(no loaded source was found)."
                     )
-                return _out(status, saved_id, saved)
+                return _out(status, saved_id, saved, ui={
+                    "gpm_vlm_prompt_presets_changed": saved_id,
+                    "gpm_vlm_prompt_saver_loaded_id": saved_id,
+                    "gpm_vlm_prompt_saver_loaded_name": saved_bundle["name"],
+                    "gpm_vlm_prompt_saver_loaded_system_prompt": saved_bundle["system_prompt"],
+                    "gpm_vlm_prompt_saver_loaded_use_ban_list": "ON" if saved_bundle["use_ban_list"] else "OFF",
+                    "gpm_vlm_prompt_saver_loaded_ban_list": "\n".join(saved_bundle["ban_list"]),
+                })
 
             if action_key == "UPDATE EXISTING USER PRESET":
                 print(f"[GPM Prompt Saver backend] SAVE/UPDATE/DELETE action executed: {action_key}")
@@ -309,10 +323,15 @@ class GPMVLMPromptSaverNode:
                     "version": loaded_version or 1,
                 }
                 saved = save_user_preset(draft)
-                return _out(f"Updated user preset '{loaded_id}'.", loaded_id, saved)
+                return _out(f"Updated user preset '{loaded_id}'.", loaded_id, saved,
+                            ui={"gpm_vlm_prompt_presets_changed": loaded_id})
 
             if action_key == "DELETE USER PRESET":
                 print(f"[GPM Prompt Saver backend] SAVE/UPDATE/DELETE action executed: {action_key}")
+                selected = get_preset_by_id(preset_id_from_choice(load_preset)) if str(load_preset or "").strip() else None
+                if selected and selected.get("editable") and selected.get("id") != loaded_id:
+                    return _out("Cannot delete: the selected preset is not loaded. Load it first.", "",
+                                {"ok": False, "deleted": False, "error": "selected_preset_not_loaded"})
                 if not loaded_id:
                     return _out(
                         "Cannot delete preset: no source has been loaded. Run LOAD FROM SOURCE first.",
@@ -330,7 +349,9 @@ class GPMVLMPromptSaverNode:
                     _clear_state(unique_id)
                 payload = {"ok": bool(deleted), "deleted": bool(deleted), "preset_id": loaded_id}
                 status = f"Deleted user preset '{loaded_id}'." if deleted else f"User preset '{loaded_id}' was not found."
-                return _out(status, loaded_id, payload)
+                return _out(status, loaded_id, payload,
+                            ui={"gpm_vlm_prompt_presets_changed": loaded_id,
+                                "gpm_vlm_prompt_saver_cleared_id": loaded_id} if deleted else None)
 
             return _out(
                 f"Unknown action '{action_key}'.",

@@ -62,7 +62,8 @@ def test_user_preset_prompt_retrieval(tmp_path: Path, monkeypatch):
     assert status == ""
     assert preset["id"] == "user-1"
     assert preset["family"] == "Natural Language"
-    assert preset["system_prompt"] == "custom prompt"
+    assert preset["system_prompt"].startswith("custom prompt")
+    assert "Final validation before returning JSON" in preset["system_prompt"]
 
 
 def test_ban_list_appends_instruction(tmp_path: Path, monkeypatch):
@@ -86,6 +87,7 @@ def test_ban_list_appends_instruction(tmp_path: Path, monkeypatch):
     assert "Avoid using these terms unless they are explicitly visible and necessary: term1, term2." in preset[
         "system_prompt"
     ]
+    assert "Final validation before returning JSON" in preset["system_prompt"]
 
 
 def test_malformed_user_preset_json_does_not_crash_listing(tmp_path: Path, monkeypatch):

@@ -19,6 +19,13 @@ _DEFAULT_PRESET_BY_FAMILY = {
     "natural": "builtin-natural-language",
 }
 
+_FINAL_OUTPUT_VALIDATION = (
+    "Final validation before returning JSON: use only directly visible facts. Do not infer an event, purpose, "
+    "relationship, mood, formality, celebration, or story. Keep every setting, background, lighting, weather, "
+    "architecture, furniture, prop, and non-primary animal in scene_prompt only. Delete any person_prompt clause "
+    "that describes the setting or scene. Use specific visible names instead of vague placeholders."
+)
+
 
 def _normalize_family_for_lookup(family: str | None) -> str:
     raw = str(family or "").strip()
@@ -61,6 +68,11 @@ def _append_ban_list_instruction(system_prompt: str, preset: dict[str, Any]) -> 
     return f"{base}\n\n{instruction}".strip() if base else instruction
 
 
+def _append_final_output_validation(system_prompt: str) -> str:
+    base = str(system_prompt or "").strip()
+    return f"{base}\n\n{_FINAL_OUTPUT_VALIDATION}".strip() if base else _FINAL_OUTPUT_VALIDATION
+
+
 def list_vlm_prompt_preset_options(family: str | None = None) -> list[dict[str, str]]:
     requested_family = _normalize_family_for_lookup(family) if family else ""
     options: list[dict[str, str]] = []
@@ -71,6 +83,8 @@ def list_vlm_prompt_preset_options(family: str | None = None) -> list[dict[str, 
         if not preset_id:
             continue
         preset_family = str(preset.get("family", "")).strip().lower()
+        if not requested_family and preset_family not in _DEFAULT_PRESET_BY_FAMILY:
+            continue
         if requested_family and preset_family != requested_family:
             continue
         options.append(
@@ -117,6 +131,9 @@ def get_vlm_prompt_preset(preset_id: str, fallback_family: str | None = None) ->
     runtime_preset["system_prompt"] = _append_ban_list_instruction(
         runtime_preset.get("system_prompt", ""),
         preset_raw,
+    )
+    runtime_preset["system_prompt"] = _append_final_output_validation(
+        runtime_preset.get("system_prompt", ""),
     )
 
     backend_status = str(get_last_status() or "").strip()

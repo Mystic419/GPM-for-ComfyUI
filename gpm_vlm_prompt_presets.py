@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-ALLOWED_FAMILIES = {"sdxl", "pony", "natural"}
+ALLOWED_FAMILIES = {"sdxl", "pony", "natural", "moss"}
 _LAST_STATUS = ""
 
 _NATURAL_SKIN_GUIDANCE = (
@@ -17,12 +17,66 @@ _NATURAL_SKIN_GUIDANCE = (
     "stylization is clearly visible. "
 )
 
+_SUBJECT_GUIDANCE = (
+    "For a non-sexual image, write the reusable generation prompt for an adult subject: "
+    "use young woman or young man as appropriate when the source subject looks young or their age is unclear. "
+    "Describe adult proportions while preserving visible non-sexual clothing, pose, and other relevant details. "
+    "Use woman or man for other adult subjects; do not use girl or boy as subject labels. "
+    "This is a direction for the generated subject, not a claim about the source person's age or identity. "
+    "Do not invent an exact age. If sexual content is present and the subject may be underage or adult status "
+    "is unclear, use only neutral, non-sexual descriptions and do not describe sexual anatomy or sexual activity. "
+)
+
+MOSS_SYSTEM_PROMPT = (
+    "Analyze the supplied image. Return one JSON object only, with fields summary and items. "
+    "summary is a detailed, factual visual description of the whole image, including composition, "
+    "setting, lighting, and the main subjects where visible. Do not invent hidden or uncertain details. "
+    "For each subject describe visible pose, expression, hair, clothing, colors, materials and accessories. "
+    "Distinguish skirts, dresses, shorts and trousers when clear; avoid guessing when uncertain. "
+    "Describe natural skin texture and color variation only when visible. items is an array of visible "
+    "people, objects, and visible text in background-to-foreground order. Each item has "
+    "label (object or text), caption (description), bbox_2d [x0,y0,x1,y1], "
+    "and depth (exactly background, midground, or foreground). "
+    "Assign depth according to the image: distant scenery and background surfaces are background; "
+    "the scene between background and nearest subjects is midground; nearby subjects and their "
+    "visible foreground details are foreground. When objects overlap, the one behind is farther back. "
+    "List all background items first, then all midground items, then all foreground items. "
+    "Each coordinate is relative to the image dimensions, scaled from 0 to 1000, with origin "
+    "at the top left. For text items also include text with the exact visible characters. "
+    "Include only objects and text that are clearly visible; do not invent them. "
+    + _SUBJECT_GUIDANCE
+    + "For clearly adult subjects, describe visible nudity, anatomy, or sexual activity directly and factually "
+    "when present, without inventing details or assuming consent or identity. "
+    "Use this exact format: {\"summary\":\"overall scene\",\"items\":[{\"label\":\"object\","
+    "\"caption\":\"visible appearance\",\"bbox_2d\":[50,20,900,980],\"depth\":\"foreground\"}]}. "
+    "The label must be exactly object or text; label people as object, and put names and descriptions in caption."
+)
+
 _VISIBLE_ANATOMY_GUIDANCE = (
     "For clearly adult subjects, describe visible anatomy accurately and plainly when relevant, including breasts, "
     "nipples or areolae, vulva or vaginal opening, penis, scrotum, buttocks, and body hair. Keep those details in "
-    "person_prompt, never scene_prompt. Do not euphemize, omit, censor, or invent anatomy. Never infer age, sex, "
+    "person_prompt, never scene_prompt. The vague labels anatomical details, exposed anatomy, nude body, nudity, "
+    "naked, and revealing are not substitutes for a clearly visible specific detail. Do not euphemize, omit, censor, "
+    "or invent anatomy. Never infer age, sex, "
     "gender, identity, or anatomy hidden by pose, clothing, framing, or obstruction. If adult status is unclear, "
     "use only neutral, non-sexual visible body and clothing descriptions. "
+    "For clearly adult subjects, describe visible nudity or sexual activity directly and factually when present; "
+    "do not invent details or assume consent, identity, relationships, or intent. "
+)
+
+_DETAIL_AND_GARMENT_GUIDANCE = (
+    "First make a silent visual inventory, then return the specific observed details rather than a short summary. "
+    "Do not replace visible details with vague labels such as outfit, stylish clothes, anatomical details, or "
+    "beautiful scene. Identify a garment by its visible construction and silhouette: distinguish a skirt or dress "
+    "from shorts or pants when clear; if it is genuinely unclear, use a neutral phrase such as lower-body garment "
+    "rather than guessing. Describe visible garment color, material, texture, layers, trim, and fit when supported. "
+)
+
+_STRICT_SPLIT_GUIDANCE = (
+    "Use a strict ownership split. person_prompt contains only the subject, their visible body, hair, expression, "
+    "pose, worn or held items, and subject crop. scene_prompt contains only the surroundings, location, props not "
+    "held by the subject, lighting, weather, atmosphere, palette, and scene composition. Never place setting, "
+    "background, location, architecture, furniture, weather, time of day, lighting, or atmosphere in person_prompt. "
 )
 
 
@@ -47,11 +101,14 @@ def _builtin_presets() -> list[dict[str, Any]]:
                 "Return strict JSON only with exactly two string keys: person_prompt and scene_prompt. "
                 "If there is no clear visible main person, person_prompt must be an empty string. "
                 "If there is no clear scene/background, scene_prompt must be an empty string. "
-                "Use concise comma-separated prompt fragments (not prose), describe only visible details, "
-                "and keep person traits in person_prompt while keeping environment details in scene_prompt. "
+                "Use concise comma-separated prompt fragments, not prose. Describe only visible details. "
+                + _DETAIL_AND_GARMENT_GUIDANCE
+                + _STRICT_SPLIT_GUIDANCE
                 + _NATURAL_SKIN_GUIDANCE
+                + _SUBJECT_GUIDANCE
                 + _VISIBLE_ANATOMY_GUIDANCE
-                + "Avoid quality/rating/source tags and avoid negative prompts."
+                + "For a detailed image, include a full useful inventory in each non-empty field; do not stop after "
+                "three or four generic fragments. Avoid quality/rating/source tags and negative prompts."
             ),
             "use_ban_list": True,
             "ban_list": [],
@@ -66,11 +123,13 @@ def _builtin_presets() -> list[dict[str, Any]]:
                 "You are a prompt extraction assistant for Pony-style prompting. "
                 "Return strict JSON only with exactly two string keys: person_prompt and scene_prompt. "
                 "Use concise, lowercase, comma-separated visual tags (not prose). "
-                "Keep character/body/clothing/hair/expression tags in person_prompt and "
-                "background/environment/lighting/prop tags in scene_prompt. "
+                + _DETAIL_AND_GARMENT_GUIDANCE
+                + _STRICT_SPLIT_GUIDANCE
                 + _NATURAL_SKIN_GUIDANCE
+                + _SUBJECT_GUIDANCE
                 + _VISIBLE_ANATOMY_GUIDANCE
-                + "Describe only visible content and avoid quality/rating/source tags and negative prompts."
+                + "Use common, precise visual tags; do not collapse visible details into generic tags. Describe only "
+                "visible content and avoid quality/rating/source tags and negative prompts."
             ),
             "use_ban_list": True,
             "ban_list": [],
@@ -84,15 +143,22 @@ def _builtin_presets() -> list[dict[str, Any]]:
             "system_prompt": (
                 "You are a prompt extraction assistant for natural-language prompting. "
                 "Return strict JSON only with exactly two string keys: person_prompt and scene_prompt. "
-                "Use short descriptive caption-style clauses (not tag soup), describe only visible details, "
-                "keep subject traits in person_prompt and environment details in scene_prompt, and avoid "
+                "Use compact descriptive clauses, not tag soup or a narrative paragraph. Describe only visible details. "
+                + _DETAIL_AND_GARMENT_GUIDANCE
+                + _STRICT_SPLIT_GUIDANCE
                 + _NATURAL_SKIN_GUIDANCE
+                + _SUBJECT_GUIDANCE
                 + _VISIBLE_ANATOMY_GUIDANCE
-                + "quality/rating/source tags and negative prompts."
+                + "For a detailed image, use enough specific clauses to cover the visible subject and setting; do not "
+                "settle for a terse generic caption. Avoid quality/rating/source tags and negative prompts."
             ),
             "use_ban_list": True,
             "ban_list": [],
             "version": 1,
+        },
+        {
+            "id": "builtin-moss", "name": "MOSS", "family": "moss", "editable": False,
+            "system_prompt": MOSS_SYSTEM_PROMPT, "use_ban_list": True, "ban_list": [], "version": 1,
         },
     ]
 
@@ -234,7 +300,7 @@ def validate_preset(
         return False, "id is required"
     family = str(preset_dict.get("family", "")).strip().lower()
     if family not in ALLOWED_FAMILIES:
-        return False, "family must be one of: sdxl, pony, natural"
+        return False, "family must be one of: sdxl, pony, natural, moss"
     ban_list = preset_dict.get("ban_list")
     if not isinstance(ban_list, list):
         return False, "ban_list must be a list[str]"

@@ -216,9 +216,51 @@ function findWidget(node, name) {
   return node.widgets?.find((w) => w.name === name);
 }
 
+function promptForRootFolder(currentValue) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.style.cssText = "padding:16px;border:1px solid #666;border-radius:6px;background:#252525;color:#eee;min-width:min(500px,85vw)";
+    const form = document.createElement("form");
+    form.method = "dialog";
+    const label = document.createElement("label");
+    label.textContent = "Enter root folder path";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = currentValue || "";
+    input.style.cssText = "display:block;width:100%;box-sizing:border-box;margin:8px 0 12px;padding:6px";
+    label.appendChild(input);
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    const confirm = document.createElement("button");
+    confirm.type = "submit";
+    confirm.textContent = "OK";
+    confirm.style.marginLeft = "8px";
+    form.append(label, cancel, confirm);
+    dialog.appendChild(form);
+    document.body.appendChild(dialog);
+    let result = null;
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      result = input.value;
+      dialog.close();
+    });
+    cancel.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(result);
+    }, { once: true });
+    dialog.showModal();
+    input.focus();
+    input.select();
+  });
+}
+
 function hideWidget(widget) {
   if (!widget) return;
-  widget.type = "converted-widget";
+  // This is internal state, not a widget converted into a connection socket.
+  // Nodes 2.0 renders converted widgets as input rows.
+  widget.type = "hidden";
   widget.hidden = true;
   widget.computeSize = () => [0, 0];
   widget.draw = () => {};
@@ -477,6 +519,34 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
 
       const gridEl = document.createElement("div");
       gridEl.className = "gpm-gallery-grid";
+      // Nodes 2.0 checks focus during wheel capture, before bubbling handlers
+      // can stop the event. Mark and focus only the grid when it is hovered.
+      gridEl.dataset.captureWheel = "true";
+      gridEl.tabIndex = -1;
+      gridEl.addEventListener("pointerenter", () => {
+        if (!gridEl.contains(document.activeElement)) {
+          gridEl.focus({ preventScroll: true });
+        }
+      });
+      gridEl.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
+      // Nodes 2.0 may forward wheel input to the canvas before it reaches the
+      // widget. Intercept only events over this visible grid and scroll it.
+      const captureGalleryWheel = (event) => {
+        if (!gridEl.isConnected || event.ctrlKey || event.metaKey) return;
+        const hit = document.elementFromPoint(event.clientX, event.clientY);
+        if (!hit || !gridEl.contains(hit)) return;
+        const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? gridEl.clientHeight : 1;
+        gridEl.scrollTop += event.deltaY * scale;
+        gridEl.scrollLeft += event.deltaX * scale;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      window.addEventListener("wheel", captureGalleryWheel, { capture: true, passive: false });
+      const previousOnRemoved = this.onRemoved;
+      this.onRemoved = function () {
+        window.removeEventListener("wheel", captureGalleryWheel, true);
+        return previousOnRemoved?.apply(this, arguments);
+      };
 
       const errorEl = document.createElement("div");
       errorEl.className = "gpm-gallery-error";
@@ -648,6 +718,14 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
         errorEl.textContent = state.error || "";
       };
 
+      // Workflow configuration restores the serialized widget values after
+      // onNodeCreated. Bring the DOM state back in sync with that node-local
+      // value instead of keeping the creation-time SDXL default.
+      this.__gpmRestorePromptProfile = () => {
+        state.promptProfile = normalizePromptProfile(String(promptProfileWidget?.value || DEFAULT_PROMPT_PROFILE));
+        updateStaticUi();
+      };
+
       const syncPromptFromEditors = () => {
         const activePrompts = getProfilePrompts(state, state.promptProfile);
         activePrompts.person = personText.value;
@@ -662,7 +740,9 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
       };
 
       const getVisibleImageItems = () => state.items.filter((item) => item.type === "image");
+      let saveNoticeTimer;
       const saveActivePromptsToJson = async () => {
+        clearTimeout(saveNoticeTimer);
         const nodeId = await waitForNodeId();
         if (!nodeId) {
           console.warn("[GPM][save_json] skip save: missing valid node id");
@@ -748,6 +828,10 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
               scene: scenePromptAtClick,
             };
             state.error = payload.created ? "Saved prompts to new JSON." : "Saved prompts to JSON.";
+            const notice = state.error;
+            saveNoticeTimer = setTimeout(() => {
+              if (state.error === notice) { state.error = ""; updateStaticUi(); }
+            }, 3000);
           } else {
             state.error = typeof payload?.error === "string" ? payload.error : "Save failed.";
           }
@@ -968,7 +1052,7 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
         void persistState();
       };
       selectRootBtn.addEventListener("click", async () => {
-        const value = window.prompt("Enter root folder path", state.rootFolder || "");
+        const value = await promptForRootFolder(state.rootFolder);
         if (value === null) {
           return;
         }
@@ -1020,6 +1104,7 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
         state.promptProfile = Object.prototype.hasOwnProperty.call(PROMPT_PROFILES, profileSelect.value)
           ? profileSelect.value
           : DEFAULT_PROMPT_PROFILE;
+        setWidgets();
         if (state.selectedImageRel) {
           await loadPrompts(state.selectedImageRel);
         }
@@ -1070,6 +1155,7 @@ function patchGalleryBrowserNodeDefinition(nodeType, nodeData) {
       hideWidget(findWidget(this, "scene_prompt_text"));
       hideWidget(findWidget(this, "prompt_profile"));
       hideWidget(findWidget(this, "randomize_mode"));
+      this.__gpmRestorePromptProfile?.();
       return result;
     };
 

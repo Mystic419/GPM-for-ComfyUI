@@ -114,6 +114,45 @@ def clean_split_prompts(person_prompt: str, scene_prompt: str, family: str) -> t
 
     person_fragments = _split_fragments(person_text)
     scene_fragments = _split_fragments(scene_text)
+    if family_name == "Natural Language":
+        scene_markers = (
+            "the setting",
+            "the scene",
+            "the background",
+            "room",
+            "interior",
+            "outdoor",
+            "street",
+            "landscape",
+            "architecture",
+            "chandelier",
+            "curtains",
+            "furniture",
+            "table",
+            "floor",
+            "wall",
+            "window",
+        )
+        person_markers = (
+            "woman",
+            "man",
+            "person",
+            "character",
+            "subject",
+        )
+        clauses = [part.strip() for part in re.split(r"(?<=[.!?])\s+", person_text) if part.strip()]
+        kept_clauses: list[str] = []
+        for clause in clauses:
+            lowered = clause.casefold()
+            has_scene = any(marker in lowered for marker in scene_markers)
+            has_person = any(marker in lowered for marker in person_markers) or bool(
+                re.search(r"\b(?:she|he|they|her|his|their)\b", lowered)
+            )
+            if has_scene and not has_person:
+                continue
+            kept_clauses.append(clause)
+        return " ".join(kept_clauses), scene_text
+
     if family_name != "SDXL":
         return ", ".join(person_fragments), ", ".join(scene_fragments)
 
@@ -221,6 +260,7 @@ def generate_with_openai_compatible_api(
     timeout_seconds: int,
     image_path: Path,
     preset: dict[str, Any],
+    api_key: str = "",
 ) -> tuple[str, str, str]:
     temperature, top_p, max_tokens = get_preset_generation_settings(preset)
     try:
@@ -248,11 +288,14 @@ def generate_with_openai_compatible_api(
     }
 
     encoded_payload = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     request_obj = urllib_request.Request(
         str(api_url).strip(),
         data=encoded_payload,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
 
     try:

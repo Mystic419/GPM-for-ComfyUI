@@ -36,12 +36,25 @@ def test_builtins_load():
     assert "builtin-sdxl" in ids
     assert "builtin-pony" in ids
     assert "builtin-natural-language" in ids
+    assert "builtin-moss" in ids
     for item in builtins:
+        if item["family"] == "moss":
+            assert "bbox_2d" in item["system_prompt"]
+            continue
         assert item["use_ban_list"] is True
         prompt = item["system_prompt"].lower()
         assert "natural, realistic details" in prompt
         assert "vulva or vaginal opening" in prompt
         assert "penis" in prompt
+        assert "anatomical details" in prompt
+        assert "distinguish a skirt or dress from shorts or pants" in prompt
+        assert "never place setting" in prompt
+        assert "young woman or young man" in prompt
+        assert "write the reusable generation prompt for an adult subject" in prompt
+        assert "not a claim about the source person's age" in prompt
+        assert "do not invent an exact age" in prompt
+        assert "do not describe sexual anatomy or sexual activity" in prompt
+        assert "describe visible nudity or sexual activity directly" in prompt
 
 
 def test_missing_user_file_is_safe(tmp_path: Path, monkeypatch):

@@ -16,6 +16,7 @@ from .gpm_vlm_runtime_base import (
     GPMVLMRuntime,
 )
 from .gpm_vlm_runtime_internal import GPMGGUFInternalRuntime, GPMInternalRuntimeConfig
+from .gpm_vlm_runtime_qwen3 import GPMQwen3Runtime, is_supported_model as is_supported_qwen3_model
 
 FAMILY_TO_JSON_FIELDS: dict[str, tuple[str, str]] = {
     "SDXL": ("sdxl_person", "sdxl_scene"),
@@ -312,6 +313,8 @@ def _build_runtime(
             keep_model_loaded=bool(internal_keep_model_loaded),
             debug_mode=bool(internal_debug_mode),
         )
+        if is_supported_qwen3_model(model_path):
+            return GPMQwen3Runtime(str(internal_model_name).strip() or model_path.name, runtime_config), ""
         return (
             GPMGGUFInternalRuntime(
                 model_name=str(internal_model_name).strip() or model_path.name,
@@ -352,6 +355,9 @@ def scan_images_with_preset(
     internal_model_path_override: str = "",
     internal_mmproj_path_override: str = "",
     skip_first_eligible: int = 0,
+    progress_journal_path: str = "",
+    resume_excluded_paths: list[str] | None = None,
+    stop_before_next_candidate: bool = False,
 ) -> dict[str, Any]:
     family = str(preset.get("family", "")).strip()
     if family not in FAMILY_TO_JSON_FIELDS:
@@ -490,7 +496,7 @@ def scan_images_with_preset(
             runtime.stop()
         except Exception:
             pass
-        if normalized_runtime_mode == RUNTIME_MODE_INTERNAL and bool(internal_unload_on_complete):
+        if normalized_runtime_mode == RUNTIME_MODE_INTERNAL and bool(internal_unload_on_complete) and not isinstance(runtime, GPMQwen3Runtime):
             _LOGGER.info("internal VLM unload_on_complete: releasing active runtime")
             cleanup_info = GPMGGUFInternalRuntime.release_instance_and_cache(
                 runtime,
@@ -499,6 +505,9 @@ def scan_images_with_preset(
             _LOGGER.info("internal VLM unload_on_complete: cleanup complete")
             summary["unload_on_complete"] = True
             summary["runtime_cleanup"] = cleanup_info
+        elif isinstance(runtime, GPMQwen3Runtime) and bool(internal_unload_on_complete):
+            summary["unload_on_complete"] = True
+            summary["runtime_cleanup"] = runtime.cleanup_metadata()
         return summary
 
     runtime_summary_metadata: dict[str, Any] = {}
@@ -523,9 +532,18 @@ def scan_images_with_preset(
     runtime_cleanup_info: dict[str, Any] | None = None
     batch_candidates_started = 0
     batch_has_more = False
+    excluded_paths = {str(path).casefold() for path in (resume_excluded_paths or [])}
+
+    def record_progress(kind: str, path: Path, detail: str = "") -> None:
+        if progress_journal_path:
+            event = {"kind": kind, "path": str(path), "detail": detail}
+            with open(progress_journal_path, "a", encoding="utf-8") as journal:
+                journal.write(json.dumps(event, ensure_ascii=False) + "\n")
 
     try:
         for image_path in images:
+            if str(image_path).casefold() in excluded_paths:
+                continue
             if _is_execution_interrupted():
                 summary = {
                     "ok": True,
@@ -560,6 +578,7 @@ def scan_images_with_preset(
             if read_error:
                 failed += 1
                 failures.append(_scan_failure_record(image_path, read_error))
+                record_progress("failed", image_path, read_error)
                 continue
 
             if normalized_overwrite_mode == OVERWRITE_SKIP_EXISTING and _family_slot_has_prompt_data(
@@ -567,6 +586,7 @@ def scan_images_with_preset(
             ):
                 skipped += 1
                 skipped_files.append(_scan_skipped_record(image_path, "family slot already populated"))
+                record_progress("skipped", image_path, "family slot already populated")
                 continue
 
             # A parent process can defer a candidate after a worker timeout.
@@ -576,14 +596,19 @@ def scan_images_with_preset(
                 remaining_deferred_skips -= 1
                 skipped += 1
                 skipped_files.append(_scan_skipped_record(image_path, "deferred after worker timeout"))
+                record_progress("skipped", image_path, "deferred after worker timeout")
                 continue
 
             # Limit newly eligible images, not the first N files in the
             # folder.  This makes reruns advance past completed sidecars.
+            if stop_before_next_candidate:
+                batch_has_more = True
+                break
             if batch_limit and batch_candidates_started >= batch_limit:
                 batch_has_more = True
                 break
             batch_candidates_started += 1
+            record_progress("started", image_path)
 
             # Explicitly scope and reset per-image request state.  Some VLM
             # responses occasionally miss the strict JSON contract even though
@@ -619,6 +644,7 @@ def scan_images_with_preset(
             if backend_error:
                 failed += 1
                 failures.append(_scan_failure_record(image_path, backend_error))
+                record_progress("failed", image_path, backend_error)
                 continue
 
             debug_mode_enabled = bool(runtime_summary_metadata.get("debug_mode", False))
@@ -651,6 +677,7 @@ def scan_images_with_preset(
                         skipped_files.append(
                             _scan_skipped_record(image_path, f"debug guard: {mismatch_warning}")
                         )
+                        record_progress("skipped", image_path, f"debug guard: {mismatch_warning}")
                         continue
 
             payload = dict(existing_payload)
@@ -689,14 +716,18 @@ def scan_images_with_preset(
             except OSError as exc:
                 failed += 1
                 failures.append(_scan_failure_record(image_path, f"write failed: {exc}"))
+                record_progress("failed", image_path, f"write failed: {exc}")
                 continue
 
             processed += 1
+            record_progress("processed", image_path)
     finally:
         try:
             runtime.stop()
         finally:
-            if normalized_runtime_mode == RUNTIME_MODE_INTERNAL and bool(internal_unload_on_complete):
+            if isinstance(runtime, GPMQwen3Runtime) and bool(internal_unload_on_complete):
+                runtime_cleanup_info = runtime.cleanup_metadata()
+            if normalized_runtime_mode == RUNTIME_MODE_INTERNAL and bool(internal_unload_on_complete) and not isinstance(runtime, GPMQwen3Runtime):
                 _LOGGER.info("internal VLM unload_on_complete: releasing active runtime")
                 runtime_cleanup_info = GPMGGUFInternalRuntime.release_instance_and_cache(
                     runtime,

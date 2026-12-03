@@ -136,7 +136,7 @@ function loadedFromResultTuple(resultTuple) {
 }
 
 function captureLoadedStateFromMessage(node, message) {
-  const uiPayload = message?.ui;
+  const uiPayload = message?.ui ?? message;
   const fromUi = loadedFromUiPayload(uiPayload);
   if (fromUi) return fromUi;
   const fromResult = loadedFromResultTuple(message?.result);
@@ -241,6 +241,11 @@ app.registerExtension({
 
     nodeType.prototype.onExecuted = function (message) {
       const result = typeof originalOnExecuted === "function" ? originalOnExecuted.apply(this, arguments) : undefined;
+      const clearedId = firstUiValue(message?.ui ?? message, "gpm_vlm_prompt_saver_cleared_id");
+      if (clearedId && resolveLoadedState(this)?.id === String(clearedId)) {
+        this.gpmVlmPromptSaverLoaded = null;
+        if (this.properties) delete this.properties[LOADED_STATE_KEY];
+      }
       const loaded = captureLoadedStateFromMessage(this, message);
       if (loaded && storeLoadedState(this, loaded)) {
         populateSaverWidgets(this);
@@ -281,8 +286,15 @@ app.registerExtension({
   async setup() {
     if (api && typeof api.addEventListener === "function" && !window.__gpmVlmPromptSaverExecutedProbeBound) {
       api.addEventListener("executed", (event) => {
-        if (!DEBUG_GPM_VLM_PROMPT_SAVER_EXECUTION) return;
         const detail = event?.detail ?? event;
+        const output = detail?.output ?? detail?.ui ?? {};
+        if (firstUiValue(output, "gpm_vlm_prompt_presets_changed") ||
+            firstUiValue(output?.ui, "gpm_vlm_prompt_presets_changed")) {
+          Promise.resolve().then(() => app.refreshComboInNodes?.()).catch((error) => {
+            console.warn("[GPM VLM Prompt Saver] could not refresh preset choices", error);
+          });
+        }
+        if (!DEBUG_GPM_VLM_PROMPT_SAVER_EXECUTION) return;
         const relevant = relevantExecutionPayload(detail);
         if (!relevant) return;
         console.log("[GPM VLM Prompt Saver] executed event seen", relevant);

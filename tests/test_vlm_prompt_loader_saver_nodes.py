@@ -47,6 +47,73 @@ def _empty_bundle():
     return {"ok": False, "status": "no source", "id": "", "name": "", "family": "sdxl", "editable": False}
 
 
+def test_saver_load_action_uses_selected_moss_when_no_loader_connected(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPM_USER_DATA_DIR", str(tmp_path))
+    module = _load_module("gpm_vlm_prompt_saver_node")
+    monkeypatch.setattr(module, "STATE_FILE_PATH", tmp_path / "saver-state.json")
+    result = module.GPMVLMPromptSaverNode().run("LOAD FROM SOURCE", unique_id="moss-test", load_preset="MOSS")
+    assert result["result"][1] == "builtin-moss"
+    assert result["ui"]["gpm_vlm_prompt_saver_loaded_system_prompt"][0]
+    state = module._get_state("moss-test")
+    assert state["loaded_source_family"] == "moss"
+
+
+def test_saver_load_action_does_not_fall_back_for_missing_selected_preset(tmp_path, monkeypatch):
+    module = _load_module("gpm_vlm_prompt_saver_node")
+    monkeypatch.setenv("GPM_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(module, "STATE_FILE_PATH", tmp_path / "saver-state.json")
+    result = module.GPMVLMPromptSaverNode().run("LOAD FROM SOURCE", unique_id="missing", load_preset="missing preset")
+    assert json.loads(result[2])["error"] == "preset_not_found"
+    assert not (tmp_path / "saver-state.json").exists()
+
+
+def test_saver_notifies_frontend_after_successful_preset_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPM_USER_DATA_DIR", str(tmp_path))
+    module = _load_module("gpm_vlm_prompt_saver_node")
+    monkeypatch.setattr(module, "STATE_FILE_PATH", tmp_path / "saver-state.json")
+    saver = module.GPMVLMPromptSaverNode()
+    saver.run("LOAD FROM SOURCE", unique_id="notice", load_preset="MOSS")
+    result = saver.run("SAVE AS NEW USER PRESET", preset_name="My MOSS", unique_id="notice")
+    saved_id = result["result"][1]
+    assert result["ui"]["gpm_vlm_prompt_presets_changed"] == [saved_id]
+    saver.run("LOAD FROM SOURCE", unique_id="notice", load_preset=saved_id)
+    result = saver.run("UPDATE EXISTING USER PRESET", preset_name="Renamed", unique_id="notice")
+    assert result["ui"]["gpm_vlm_prompt_presets_changed"] == [saved_id]
+    result = saver.run("DELETE USER PRESET", unique_id="notice")
+    assert result["ui"]["gpm_vlm_prompt_presets_changed"] == [saved_id]
+
+
+def test_newly_saved_moss_preset_can_be_deleted_without_reloading(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPM_USER_DATA_DIR", str(tmp_path))
+    module = _load_module("gpm_vlm_prompt_saver_node")
+    presets = _load_module("gpm_vlm_prompt_presets")
+    monkeypatch.setattr(module, "STATE_FILE_PATH", tmp_path / "saver-state.json")
+    saver = module.GPMVLMPromptSaverNode()
+    saver.run("LOAD FROM SOURCE", unique_id="saver", load_preset="MOSS")
+    saved = saver.run("SAVE AS NEW USER PRESET", preset_name="MOSS test2", unique_id="saver", load_preset="MOSS")
+    saved_id = saved["result"][1]
+    assert saved["ui"]["gpm_vlm_prompt_saver_loaded_id"] == [saved_id]
+    assert module._get_state("saver")["loaded_source_id"] == saved_id
+    deleted = saver.run("DELETE USER PRESET", unique_id="saver", load_preset="MOSS")
+    assert json.loads(deleted["result"][2])["deleted"] is True
+    assert presets.get_preset_by_id(saved_id) is None
+    assert presets.get_preset_by_id("builtin-moss") is not None
+
+
+def test_deletion_rejects_a_different_selected_user_preset(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPM_USER_DATA_DIR", str(tmp_path))
+    module = _load_module("gpm_vlm_prompt_saver_node")
+    presets = _load_module("gpm_vlm_prompt_presets")
+    monkeypatch.setattr(module, "STATE_FILE_PATH", tmp_path / "saver-state.json")
+    first = presets.clone_preset("builtin-moss", "First")
+    second = presets.clone_preset("builtin-moss", "Second")
+    saver = module.GPMVLMPromptSaverNode()
+    saver.run("LOAD FROM SOURCE", unique_id="saver", load_preset=first["id"])
+    result = saver.run("DELETE USER PRESET", unique_id="saver", load_preset=second["id"])
+    assert json.loads(result[2])["error"] == "selected_preset_not_loaded"
+    assert presets.get_preset_by_id(first["id"]) and presets.get_preset_by_id(second["id"])
+
+
 def test_loader_emits_preset_bundle_and_json(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("GPM_USER_DATA_DIR", str(tmp_path))
     node = _loader()

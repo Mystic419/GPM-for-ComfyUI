@@ -2,7 +2,7 @@
 
 Gallery Prompt Manager (GPM) is a ComfyUI custom-node pack for turning image folders into reusable prompt assets. It scans images with a local vision-language model, stores prompt metadata next to each image, browses those assets visually, and combines selected prompt parts into a generation prompt.
 
-> **Release status:** public-release candidate. The internal scanner is validated with **Qwen2.5-VL** GGUF model/mmproj pairs. Qwen3.x/Qwen3.5 and other multimodal families remain blocked until their image-input behavior is validated.
+The internal scanner supports **Qwen2.5-VL** pairs and separately installed Qwen3-VL and Qwen3.5 vision models described below. Qwen3 model support is experimental; results vary by model.
 
 ## License
 
@@ -17,6 +17,19 @@ GPM is licensed under the [Apache License 2.0](LICENSE). You may use, modify, di
 - Combine prompt halves with optional LoRA tags.
 - Edit built-in prompt presets, create user presets, and maintain ban lists.
 - Isolate local GGUF scans in a worker process so VRAM is released when scanning ends.
+- Compile validated MOSS-Image pixel-layout JSON into a model-facing prompt with `GPM MOSS Layout Compiler`.
+
+The `GPM MOSS Folder Scanner` analyzes images using a supported Qwen3-VL or Qwen3.5 model and stores editable layouts in their JSON sidecars, preserving other prompt fields. `SKIP_EXISTING` leaves saved MOSS layouts intact; `OVERWRITE_MOSS` replaces only the MOSS layout. The separate `GPM MOSS Gallery Browser` loads those layouts when you select an image and lets you draw, edit, reorder, and save boxes. Connect its `moss_prompt`, `width`, and `height` outputs to the corresponding MOSS image-generation inputs. Drafts use the [MOSS pixel-layout format](https://github.com/OpenMOSS/MOSS-Image/blob/main/skills/moss-image-prompt-enhancer/references/layout.md). Verify detected boxes and labels before using them.
+
+To customize the MOSS scanner instructions, load the built-in `MOSS` preset in `GPM VLM Prompt Saver`, edit it, and save it as a new user preset. Select that preset in the `prompt_preset` dropdown on the MOSS Folder Scanner or MOSS Image Analyzer; the preset list updates after saving. Keep the MOSS JSON fields, depth categories, and 0–1000 bounding-box instructions in your custom prompt so the scanner can validate and compile the result. Built-in prompts cannot be overwritten.
+
+The MOSS Folder Scanner's `max_image_size` controls the longest side of the JPEG sent to the vision model: 768px, 1024px (default), 1536px, 2048px, or Original. Smaller images are not enlarged, and Original applies no GPM downscaling. The ComfyUI log records the dimensions sent for each image. This setting does not change the MOSS generation canvas. Higher values can increase memory use, processing time, and vision-token usage; the existing model context and output limits stay unchanged, so large inputs may fail. The model backend may also apply its own processing.
+
+For an image without an existing layout, the MOSS editor chooses a nearby standard aspect ratio and an approximately one-megapixel canvas with dimensions divisible by 16. Existing saved layouts keep their dimensions. The grid checkbox controls an overlay, the image visibility and opacity controls adjust the reference image, and the Object and Text buttons change the selected box type. Existing character labels remain compatible and are displayed as Object.
+
+The MOSS Gallery Browser fits its height to its controls. It adjusts when controls wrap or the layout changes, and can be resized down to the space the controls need.
+
+New MOSS scans ask the model to classify each item as background, midground, or foreground and sort the items in that order. Depth is estimated from the image and can be wrong; use the gallery arrows to correct it. Existing saved layouts are not reordered automatically.
 
 ## Included workflows
 
@@ -27,6 +40,8 @@ The `workflows/` directory contains importable ComfyUI examples. Click an image 
 | [Scanner](workflows/GPM_Scanner_workflow.json) | Configure the internal scanner and inspect its summary. |
 | [Browser and generation](workflows/GPM_browser_workflow.json) | Pick two prompt assets, combine them, and use the result in a generation graph. |
 | [Prompt editor / saver](workflows/GPM_Editor_Saver_workflow.json) | Load a preset into editable fields and save a user preset. |
+| [MOSS folder scanner](workflows/GPM-Moss-Scanner.json) | Scan a folder and save editable MOSS layouts. |
+| [MOSS gallery and generation](workflows/GPM-Moss-gallery-browser-BBOX.json) | Browse, edit, and use MOSS layouts. |
 
 ### Scan a folder
 
@@ -40,11 +55,21 @@ The `workflows/` directory contains importable ComfyUI examples. Click an image 
 
 [![Prompt editor and saver workflow](images/GPM_editor_saver_workflow.png)](workflows/GPM_Editor_Saver_workflow.json)
 
+### Scan MOSS layouts
+
+[![MOSS scanner workflow](images/GPM-Moss-Scanner.png)](workflows/GPM-Moss-Scanner.json)
+
+### Browse and edit MOSS layouts
+
+[![MOSS gallery workflow](images/GPM-Moss-gallery-browser-BBOX.png)](workflows/GPM-Moss-gallery-browser-BBOX.json)
+
+Both screenshots also contain their matching importable workflows. Set your own image folder and select locally installed model files. The scanner example uses the built-in MOSS preset; screenshots show the creator’s settings. These examples include Show Text nodes from ComfyUI-Custom-Scripts; generation also requires the corresponding MOSS nodes and models.
+
 ## Install
 
 ### ComfyUI Manager
 
-Gallery Prompt Manager is packaged for the Comfy Registry as `gallery-prompt-manager`. After its first Registry release is published, install it from ComfyUI Manager and restart ComfyUI.
+Gallery Prompt Manager is packaged for the Comfy Registry as `gallery-prompt-manager`. Install it from ComfyUI Manager and restart ComfyUI.
 
 The Registry installs the normal Python requirements. The optional internal VLM scanner additionally needs a compatible `llama-cpp-python` runtime; follow the [manual setup guide](docs/setup.md) to install the validated runtime for your hardware.
 
@@ -70,6 +95,18 @@ The installer leaves a working `llama-cpp-python` install alone. See [docs/setup
 
 ## Validated scanner model
 
+### Experimental Qwen3-VL 4B and 8B on Windows
+
+An isolated llama.cpp server can run dense Qwen3-VL vision GGUF models, including the tested [Huihui 4B](https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF) and [8B](https://huggingface.co/noctrex/Huihui-Qwen3-VL-8B-Instruct-abliterated-GGUF) pairs. GPM identifies supported architectures from GGUF metadata; other publishers and quantizations can be selected. Keep each model and its matching projector together in a separate folder. Automatic pairing only selects a local, unambiguous projector. GPM checks projector type and dimensions where available, but these checks cannot prove that different files were trained as a pair.
+
+Install a compatible Windows CUDA llama.cpp release separately; the tested version is [llama.cpp b12843](https://github.com/ggml-org/llama.cpp/releases/tag/b12843). Place its server runtime files in `qwen3_runtime/runtime/` and matching CUDA DLLs in `qwen3_runtime/cuda/` under the GPM node folder. Alternatively set `GPM_QWEN3_SERVER` to the server executable and `GPM_QWEN3_CUDA_DIR` to the CUDA DLL folder before launching ComfyUI. Restart ComfyUI, select the desired model and `(auto)` projector in the internal scanner, then test a small folder first. The 8B model requires more memory. This separate backend does not replace the Qwen2.5 runtime. Image quality and larger scans still need broader testing.
+
+### Experimental Qwen3.5 4B and 9B on Windows
+
+The same isolated runtime can use dense Qwen3.5 vision GGUF models, including the tested Huihui 4B and 9B pairs. Each model needs its matching vision projector. Other Qwen3.5 models and quantizations are experimental: model size, runtime support, output quality, and MOSS bounding-box accuracy can vary. Try a small test folder before a larger scan.
+
+### Qwen2.5-VL
+
 GPM’s internal scanner is currently validated with the Qwen2.5-VL captioning GGUF family. The included scanner workflow uses this family:
 
 - [Qwen2.5-VL Abliterated Caption GGUF](https://huggingface.co/prithivMLmods/Qwen2.5-VL-Abliterated-Caption-GGUF)
@@ -80,7 +117,7 @@ Use a matching model and `mmproj` from the same release. Place both under one of
 - `ComfyUI/models/llm/GGUF/`
 - `ComfyUI/models/GGUF/`
 
-Fresh scanner nodes prioritize detected Qwen2.5-VL files in the model dropdown. Qwen3.x/Qwen3.5 entries may appear if installed, but are not approved for internal scanning yet.
+Fresh scanner nodes prioritize detected Qwen2.5-VL files in the model dropdown. Qwen3-VL and Qwen3.5 entries use the separate experimental Windows runtime described above.
 
 ## Quick start
 
@@ -100,6 +137,10 @@ The scanner keeps the model loaded for a normal scan. A parent-side watchdog obs
 | `GPM VLM Scanner (Internal)` | Scan one selected prompt preset with the validated local GGUF runtime. |
 | `GPM VLM Scanner (Internal Advanced)` | Scan one or more prompt families with advanced runtime controls. |
 | `GPM Gallery Browser` | Browse image folders and load prompt sidecars. |
+| `GPM MOSS Folder Scanner` | Scan image folders and save MOSS layouts in sidecars. |
+| `GPM MOSS Image Analyzer` | Analyze one image and output a MOSS layout. |
+| `GPM MOSS Gallery Browser` | Browse images and edit, reorder, and save MOSS layouts. |
+| `GPM MOSS Layout Compiler` | Compile an editable pixel layout for MOSS generation. |
 | `GPM Prompt Combiner` | Join person, scene, and optional LoRA tags into a clean prompt. |
 | `GPM VLM Prompt Saver` | Load, edit, create, update, or delete user prompt presets. |
 | `GPM VLM Prompt Loader` | Emit a preset bundle for connected Saver workflows. |
@@ -124,7 +165,7 @@ GPM writes prompt data in a JSON file beside the scanned image, preserving unrel
 
 ## Prompt presets
 
-Built-in presets are available for `SDXL`, `Pony`, and `Natural Language`. They are read-only templates. User presets are stored separately at:
+Built-in presets are available for `SDXL`, `Pony`, `Natural Language`, and `MOSS`. They are read-only templates. User presets are stored separately at:
 
 ```text
 ComfyUI/user/default/GPM/vlm_prompt_presets.json
@@ -137,7 +178,6 @@ Use **Load selected preset into fields** on `GPM VLM Prompt Saver`, edit the vis
 - Start with `GPM VLM Internal Diagnostics` when model or `llama_cpp` setup does not behave as expected.
 - Confirm the model and `mmproj` come from the same Qwen2.5-VL release.
 - Use `debug_mode=ON` when investigating unexpected captions; it writes runtime trace data to sidecar metadata.
-- Read [docs/troubleshooting.md](docs/troubleshooting.md) for known setup and scanner issues.
 - Include your ComfyUI version, GPM commit/version, selected model/mmproj names, and relevant scanner summary when opening a bug report.
 
 ## Development
@@ -153,9 +193,8 @@ Additional documentation:
 
 - [Setup guide](docs/setup.md)
 - [Architecture](docs/architecture.md)
-- [Troubleshooting](docs/troubleshooting.md)
 - [Changelog](CHANGELOG.md)
 
 ## Before publishing a release
 
-The code, workflows, screenshots, documentation, and verification instructions are prepared for a public release. See [docs/public-release-checklist.md](docs/public-release-checklist.md) before creating the first public tag or GitHub release.
+The code, workflows, screenshots, documentation, and verification instructions are prepared for a public release. See [docs/public-release-checklist.md](docs/public-release-checklist.md) when preparing a release.

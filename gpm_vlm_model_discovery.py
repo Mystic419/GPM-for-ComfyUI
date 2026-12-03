@@ -3,6 +3,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+if __package__:
+    from .gpm_gguf_metadata import read_metadata
+else:
+    from gpm_gguf_metadata import read_metadata
 
 AUTO_MMPROJ_OPTION = "(auto)"
 
@@ -133,6 +137,43 @@ def _normalize_match_name(raw: str) -> str:
 
 
 def _auto_pair_mmproj(model_path: Path, mmproj_paths: list[Path]) -> Path | None:
+    # This tested model uses a generic projector name. Never pair a generic
+    # projector from another folder: another model can use the same filename.
+    qwen3_names = {
+        "huihui-qwen3-vl-4b-instruct-abliterated-q4_k_m.gguf": {"mmproj-f16.gguf"},
+        "huihui-qwen3-vl-8b-instruct-abliterated-q4_k_m.gguf": {"mmproj-f16.gguf", "8b-mmproj-f16.gguf"},
+        "huihui-qwen3.5-4b-abliterated.q4_k_m.gguf": {"huihui-qwen3.5-4b-abliterated.mmproj-q8_0.gguf"},
+        "huihui-qwen3.5-9b-abliterated.q5_k_m.gguf": {"huihui-qwen3.5-9b-abliterated.mmproj-q8_0.gguf"},
+    }
+    allowed = qwen3_names.get(model_path.name.casefold())
+    if allowed is not None:
+        local = [path for path in mmproj_paths if path.parent == model_path.parent
+                 and path.name.casefold() in allowed]
+        if len(local) == 1:
+            return local[0]
+        return None
+    metadata = read_metadata(model_path)
+    architecture = metadata.get("general.architecture")
+    if architecture in ("qwen3vl", "qwen35"):
+        model_dim = metadata.get(f"{architecture}.embedding_length")
+        candidates = []
+        for path in mmproj_paths:
+            if path.parent != model_path.parent:
+                continue
+            projector = read_metadata(path)
+            projector_dim = projector.get("clip.vision.projection_dim")
+            if projector.get("clip.projector_type") != "qwen3vl_merger":
+                continue
+            if model_dim and projector_dim and model_dim != projector_dim:
+                continue
+            candidates.append((path, projector))
+        model_name = str(metadata.get("general.name", "")).casefold()
+        if len(candidates) == 1:
+            path, info = candidates[0]
+            projector_name = str(info.get("general.name", "")).casefold()
+            return path if not model_name or not projector_name or model_name == projector_name else None
+        matching = [path for path, info in candidates if model_name and str(info.get("general.name", "")).casefold() == model_name]
+        return matching[0] if len(matching) == 1 else None
     model_key = _normalize_match_name(model_path.stem)
     if not model_key:
         return None

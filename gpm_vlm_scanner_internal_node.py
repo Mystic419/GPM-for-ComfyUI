@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -77,7 +78,11 @@ def _build_internal_status_text(summary: dict[str, Any]) -> str:
     error_text = str(summary.get("error", "")).strip()
     if error_text and error_text.startswith(_INTERNAL_STARTUP_ERROR_PREFIXES):
         return f"Startup failed: {error_text}"
-    return _build_status_text(summary)
+    status = _build_status_text(summary)
+    deferred = int(summary.get("deferred_timeout_candidates", 0) or 0)
+    if deferred and not error_text:
+        status += f" | Deferred {deferred} (included in skipped; retry later)"
+    return status
 
 
 def _model_choices() -> list[str]:
@@ -157,6 +162,14 @@ def _preset_id_from_choice(value: Any, family: str | None = None) -> str:
     for preset_id, label in _preset_choice_pairs_for_family(family):
         if requested == preset_id or requested == label:
             return preset_id
+    # The basic scanner has one picker containing every family, but legacy
+    # callers still provide SDXL as its fallback family.  If the displayed
+    # name belongs to another family, resolve it from the complete picker
+    # before allowing the fallback path to run.
+    if family:
+        for preset_id, label in _preset_choice_pairs_for_family():
+            if requested == preset_id or requested == label:
+                return preset_id
     return requested
 
 
@@ -218,6 +231,7 @@ def _build_internal_scan_request(
         "threads": int(threads),
         "batch_size": int(batch_size),
         "debug_mode": bool(debug_mode),
+        "parent_process_id": os.getpid(),
     }
     if isinstance(preset_payload, dict):
         payload["preset"] = dict(preset_payload)
@@ -328,6 +342,44 @@ def _sidecar_snapshot(root_folder: str) -> dict[Path, int]:
         return {}
 
 
+def _raise_if_execution_interrupted() -> None:
+    """Raise ComfyUI's normal interruption exception when Cancel was pressed."""
+    try:
+        from comfy import model_management  # type: ignore
+
+        model_management.throw_exception_if_processing_interrupted()
+    except ImportError:
+        # Tests and diagnostics can invoke this helper without a live server.
+        return
+
+
+def _stop_worker_process(process: Any | None) -> None:
+    """Best-effort shutdown for the one process that owns llama.cpp and the GPU."""
+    if process is None:
+        return
+    try:
+        if process.poll() is not None:
+            return
+    except Exception:
+        pass
+    try:
+        process.kill()
+    except Exception:
+        try:
+            process.terminate()
+        except Exception:
+            return
+    try:
+        process.wait(timeout=5)
+    except TypeError:
+        try:
+            process.wait()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def _run_internal_scan_subprocess(
     *,
     request: dict[str, Any],
@@ -346,7 +398,24 @@ def _run_internal_scan_subprocess(
         output_path = temp_root / "output.json"
         stdout_path = temp_root / "stdout.log"
         stderr_path = temp_root / "stderr.log"
-        request_path.write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
+        journal_path = temp_root / "progress.jsonl"
+        worker_request = dict(request, progress_journal_path=str(journal_path))
+        request_path.write_text(json.dumps(worker_request, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def progress_events() -> list[dict[str, Any]]:
+            events = []
+            try:
+                with journal_path.open("r", encoding="utf-8") as journal:
+                    for line in journal:
+                        try:
+                            event = json.loads(line)
+                            if isinstance(event, dict) and event.get("path") and event.get("kind"):
+                                events.append(event)
+                        except json.JSONDecodeError:
+                            continue
+            except OSError:
+                pass
+            return events
 
         cmd = [
             sys.executable,
@@ -356,6 +425,7 @@ def _run_internal_scan_subprocess(
             "--output-json",
             str(output_path),
         ]
+        process: Any | None = None
         try:
             with stdout_path.open("w", encoding="utf-8") as stdout_handle, stderr_path.open("w", encoding="utf-8") as stderr_handle:
                 process = subprocess.Popen(
@@ -369,7 +439,9 @@ def _run_internal_scan_subprocess(
                 observed_progress = False
                 progress_intervals: list[float] = []
                 while process.poll() is None:
+                    _raise_if_execution_interrupted()
                     time.sleep(WATCHDOG_POLL_SECONDS)
+                    _raise_if_execution_interrupted()
                     changed_ns = _latest_sidecar_change_ns(str(request.get("root_folder", "")), baseline)
                     now = time.time()
                     if changed_ns is not None:
@@ -383,13 +455,13 @@ def _run_internal_scan_subprocess(
                     if not observed_progress:
                         if now - start_ts <= WATCHDOG_STARTUP_GRACE_SECONDS:
                             continue
-                        process.kill()
-                        process.wait()
+                        _stop_worker_process(process)
                         summary = _empty_scan_error(preset_id, "internal scan worker stalled before producing scan output")
                         summary["worker_return_code"] = None
                         summary["worker_elapsed_seconds"] = round(now - start_ts, 3)
                         summary["worker_stalled"] = True
                         summary["worker_progress_seen"] = False
+                        summary["progress_events"] = progress_events()
                         return summary
                     average_interval = sum(progress_intervals) / len(progress_intervals) if progress_intervals else 4.0
                     idle_limit = min(
@@ -397,14 +469,14 @@ def _run_internal_scan_subprocess(
                         max(WATCHDOG_MIN_IDLE_SECONDS, average_interval * 3.0),
                     )
                     if now - last_progress_at > idle_limit:
-                        process.kill()
-                        process.wait()
+                        _stop_worker_process(process)
                         summary = _empty_scan_error(preset_id, "internal scan worker stalled while processing an image")
                         summary["worker_return_code"] = None
                         summary["worker_elapsed_seconds"] = round(now - start_ts, 3)
                         summary["worker_stalled"] = True
                         summary["worker_progress_seen"] = True
                         summary["worker_idle_limit_seconds"] = round(idle_limit, 3)
+                        summary["progress_events"] = progress_events()
                         return summary
                 # poll() has observed completion, but wait() releases the OS
                 # process handle before TemporaryDirectory cleans the logs.
@@ -413,11 +485,17 @@ def _run_internal_scan_subprocess(
                     wait_fn()
                 completed_return_code = int(process.returncode or 0)
         except Exception as exc:
+            _stop_worker_process(process)
             elapsed = round(time.time() - start_ts, 3)
             summary = _empty_scan_error(preset_id, f"internal scan worker launch failed: {exc}")
             summary["worker_return_code"] = None
             summary["worker_elapsed_seconds"] = elapsed
             return summary
+        except BaseException:
+            # InterruptProcessingException inherits BaseException. Let it
+            # reach ComfyUI so the normal cancelled status is displayed.
+            _stop_worker_process(process)
+            raise
 
         stdout_tail = _tail_text(stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else "")
         stderr_tail = _tail_text(stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else "")
@@ -451,6 +529,7 @@ def _run_internal_scan_subprocess(
 
         loaded["worker_return_code"] = completed_return_code
         loaded["worker_elapsed_seconds"] = elapsed
+        loaded["progress_events"] = progress_events()
         if completed_return_code != 0:
             loaded["worker_failed"] = True
             loaded["worker_exit_error"] = f"internal scan worker exited with nonzero code ({completed_return_code})"
@@ -587,12 +666,17 @@ def _run_internal_scan(
         remaining = max(0, int(scan_limit))
         worker_summaries: list[dict[str, Any]] = []
         deferred_timeout_candidates = 0
+        recovered_events: list[dict[str, Any]] = []
+        resume_excluded_paths: set[str] = set()
+        journal_recovery = False
         while True:
             batch_request = dict(request)
             # Keep the model loaded for the normal whole scan.  A finite user
             # limit is still honored as one worker request.
             batch_request["scan_limit"] = remaining if remaining > 0 else 0
-            batch_request["skip_first_eligible"] = deferred_timeout_candidates
+            batch_request["skip_first_eligible"] = 0 if journal_recovery else deferred_timeout_candidates
+            batch_request["resume_excluded_paths"] = list(resume_excluded_paths)
+            batch_request["stop_before_next_candidate"] = bool(journal_recovery and scan_limit > 0 and remaining == 0)
             batch_summary = subprocess_runner(request=batch_request, timeout_seconds=0)
             if not isinstance(batch_summary, dict):
                 batch_summary = _empty_scan_error(preset_id, "internal scan returned invalid worker summary payload")
@@ -603,8 +687,28 @@ def _run_internal_scan(
             # Defer it only for this execution, then continue the folder.  It is
             # intentionally left without a sidecar so a later rescan can retry it.
             if bool(batch_summary.get("worker_stalled", False)) and bool(batch_summary.get("worker_progress_seen", False)):
-                deferred_timeout_candidates += 1
+                events = batch_summary.pop("progress_events", [])
+                terminal = {str(e.get("path", "")).casefold() for e in events
+                            if e.get("kind") in {"processed", "failed", "skipped"}}
+                active = next((e for e in reversed(events) if e.get("kind") == "started"
+                               and str(e.get("path", "")).casefold() not in terminal), None)
+                if events and (active or terminal):
+                    journal_recovery = True
+                    if remaining > 0:
+                        remaining = max(0, remaining - sum(e.get("kind") == "started" for e in events))
+                    recovered_events.extend(e for e in events if e.get("kind") in {"processed", "failed", "skipped"})
+                    if active:
+                        recovered_events.append({"kind": "skipped", "path": active["path"],
+                                                 "detail": "deferred after worker timeout"})
+                        deferred_timeout_candidates += 1
+                    resume_excluded_paths.update(str(e["path"]) for e in recovered_events if e.get("path"))
+                else:
+                    deferred_timeout_candidates += 1
                 continue
+            if journal_recovery:
+                recovered_events.extend(batch_summary.pop("progress_events", []))
+            else:
+                batch_summary.pop("progress_events", None)
             worker_summaries.append(batch_summary)
 
             candidates_started = max(0, int(batch_summary.get("batch_candidates_started", 0) or 0))
@@ -618,6 +722,18 @@ def _run_internal_scan(
             ):
                 break
         summary = _combine_worker_batch_summaries(worker_summaries)
+        if journal_recovery and bool(summary.get("ok", False)):
+            outcomes = {}
+            for event in recovered_events:
+                if event.get("kind") in {"processed", "failed", "skipped"} and event.get("path"):
+                    outcomes[str(event["path"]).casefold()] = event
+            summary["processed"] = sum(e["kind"] == "processed" for e in outcomes.values())
+            summary["failed"] = sum(e["kind"] == "failed" for e in outcomes.values())
+            summary["skipped"] = sum(e["kind"] == "skipped" for e in outcomes.values())
+            summary["failures"] = [{"path": e["path"], "error": e.get("detail", "")}
+                                   for e in outcomes.values() if e["kind"] == "failed"]
+            summary["skipped_files"] = [{"path": e["path"], "reason": e.get("detail", "")}
+                                        for e in outcomes.values() if e["kind"] == "skipped"]
         if deferred_timeout_candidates:
             warnings = summary.get("warnings", [])
             warnings = list(warnings) if isinstance(warnings, list) else []
@@ -683,6 +799,9 @@ class GPMVLMScannerInternal:
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("summary_json", "status_text")
     FUNCTION = "scan"
+    # A scan is an action, not merely a value transform. Marking it as an
+    # output node lets ComfyUI and group-queue extensions run it directly.
+    OUTPUT_NODE = True
     CATEGORY = "GPM"
 
     def scan(
@@ -765,6 +884,7 @@ class GPMVLMScannerInternalAdvanced:
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("summary_json", "status_text")
     FUNCTION = "scan"
+    OUTPUT_NODE = True
     CATEGORY = "GPM"
 
     def scan(

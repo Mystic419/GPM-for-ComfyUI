@@ -54,3 +54,16 @@ def test_clean_split_prompts_preserves_empty_person_prompt():
 
     assert cleaned_person == ""
     assert cleaned_scene == "city street, evening lighting"
+
+
+def test_clean_split_prompts_removes_scene_sentence_from_natural_person_prompt():
+    person_prompt = (
+        "A woman with blue hair wears a red dress. "
+        "The setting appears to be an elegant room with a chandelier and curtains."
+    )
+    scene_prompt = "An elegant room with purple curtains and a chandelier."
+
+    cleaned_person, cleaned_scene = clean_split_prompts(person_prompt, scene_prompt, "Natural Language")
+
+    assert cleaned_person == "A woman with blue hair wears a red dress."
+    assert cleaned_scene == scene_prompt

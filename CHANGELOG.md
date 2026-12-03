@@ -2,7 +2,22 @@
 
 All notable user-visible changes should be recorded here.
 
-## Unreleased
+## 1.1.0 - 2026-12-02
+
+### Added
+- Added MOSS folder and single-image scanners, an editable gallery with bounding boxes, and a MOSS layout compiler.
+- Added MOSS scanner and gallery example workflows and screenshots with embedded workflows.
+- Added separately installed Windows llama.cpp support for dense Qwen3-VL and Qwen3.5 GGUF vision models with matching projectors.
+- Added the editable MOSS prompt preset and maximum scanner input image size selector.
+
+### Changed
+- MOSS layouts preserve existing sidecar fields and order new detections from background to foreground where possible. Users can edit boxes, text, ordering, image visibility, and opacity.
+- The MOSS gallery outputs the compiled prompt and canvas dimensions for image generation.
+- Preset choices refresh after user presets are saved or deleted.
+
+### Fixed
+- Improved scanner progress accounting across worker restarts and Windows worker shutdown handling.
+- Improved gallery scrolling, editor sizing, per-image draft reset, and save confirmation feedback.
 
 ## 1.0.2 - 2026-09-30
 

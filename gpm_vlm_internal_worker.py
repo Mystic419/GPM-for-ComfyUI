@@ -5,6 +5,8 @@ import importlib.util
 import json
 import os
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -59,6 +61,55 @@ def _empty_scan_error(preset_id: str, message: str) -> dict[str, Any]:
         "failed": 0,
         "failures": [],
     }
+
+
+def _parent_process_is_alive(parent_pid: int) -> bool:
+    if parent_pid <= 0:
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel.CloseHandle.restype = wintypes.BOOL
+            process_handle = kernel.OpenProcess(0x1000, False, parent_pid)
+            if not process_handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel.GetExitCodeProcess(process_handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel.CloseHandle(process_handle)
+        except Exception:
+            return True
+    try:
+        os.kill(parent_pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _start_parent_watchdog(parent_pid: int) -> None:
+    if parent_pid <= 0:
+        return
+
+    def watch_parent() -> None:
+        while True:
+            time.sleep(1.0)
+            if not _parent_process_is_alive(parent_pid):
+                # No ComfyUI result can be consumed after the parent exits;
+                # terminate this independent GGUF process and release the GPU.
+                os._exit(3)
+
+    threading.Thread(target=watch_parent, name="gpm-parent-watchdog", daemon=True).start()
 
 
 def _run_worker_scan(request: dict[str, Any]) -> dict[str, Any]:
@@ -124,12 +175,18 @@ def _run_worker_scan(request: dict[str, Any]) -> dict[str, Any]:
             internal_unload_on_complete=True,
             internal_debug_mode=bool(request.get("debug_mode", False)),
             skip_first_eligible=int(request.get("skip_first_eligible", 0)),
+            progress_journal_path=str(request.get("progress_journal_path", "")),
+            resume_excluded_paths=request.get("resume_excluded_paths", []),
+            stop_before_next_candidate=bool(request.get("stop_before_next_candidate", False)),
         )
     except Exception as exc:
         return _empty_scan_error(preset_id, f"internal scan execution failed: {exc}")
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Qwen3 containment must only assign this dedicated worker to a job,
+    # never the ComfyUI host process used by in-process execution modes.
+    os.environ["GPM_INTERNAL_WORKER_PROCESS"] = "1"
     parser = argparse.ArgumentParser(description="GPM internal VLM worker")
     parser.add_argument("--request-json", required=True, help="Path to request JSON file")
     parser.add_argument("--output-json", required=True, help="Path to output summary JSON file")
@@ -148,6 +205,12 @@ def main(argv: list[str] | None = None) -> int:
         summary = _empty_scan_error("", "request JSON must be an object")
         output_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         return 2
+
+    try:
+        parent_pid = int(request.get("parent_process_id", 0) or 0)
+    except (TypeError, ValueError):
+        parent_pid = 0
+    _start_parent_watchdog(parent_pid)
 
     summary = _run_worker_scan(request)
     if not isinstance(summary, dict):
