@@ -60,3 +60,7 @@ input/
 output/
 temp/
 cache/
+
+# Optional isolated Qwen3 runtime and interrupted setup staging
+qwen3_runtime/
+gpm_qwen3_install_*/

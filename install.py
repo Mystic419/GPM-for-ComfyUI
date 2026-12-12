@@ -665,6 +665,16 @@ def main() -> int:
         _log(f"Internal support detail: {internal_error}")
         return 1
 
+    if os.environ.get("GPM_QWEN3_AUTO_INSTALL", "1").strip().lower() not in {"0", "false", "no"}:
+        _log("Checking optional isolated Qwen3 runtime; supported Windows NVIDIA systems may download about 630 MB.")
+        try:
+            result = subprocess.run([sys.executable, str(SCRIPT_DIR / "setup_qwen3_runtime.py")], timeout=1800, check=False)
+            if result.returncode:
+                _log("Optional Qwen3 setup was not completed. See docs/setup.md to install or repair it.")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _log(f"Optional Qwen3 setup could not finish: {exc}. See docs/setup.md.")
+    else:
+        _log("Optional Qwen3 runtime automatic setup disabled by GPM_QWEN3_AUTO_INSTALL.")
     _log("Install flow complete.")
     return 0
 

@@ -2,6 +2,14 @@
 
 All notable user-visible changes should be recorded here.
 
+## 1.1.1 - 2026-12-11
+
+### Added
+- Added isolated Qwen3/Qwen3.5 runtime setup and repair for supported Windows NVIDIA systems using checksum-verified official llama.cpp packages.
+
+### Fixed
+- Improved missing-runtime and server-startup guidance for Qwen3 models.
+
 ## 1.1.0 - 2026-12-02
 
 ### Added

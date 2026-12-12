@@ -67,7 +67,9 @@ class GPMQwen3Runtime(GPMVLMRuntime):
             server = Path(os.environ.get("GPM_QWEN3_SERVER", str(root / "runtime" / "llama-server.exe")))
             cuda = Path(os.environ.get("GPM_QWEN3_CUDA_DIR", str(root / "cuda")))
             if not server.is_file():
-                return False, "Qwen3's optional isolated runtime is not installed (llama-server.exe was not found)."
+                return False, (f"Qwen3 runtime executable not found: {server}. "
+                               "Run python setup_qwen3_runtime.py in the GPM folder to install it; "
+                               "see docs/setup.md for manual setup or repair.")
             env = dict(os.environ)
             env["PATH"] = str(cuda) + os.pathsep + env.get("PATH", "")
             with socket.socket() as sock:
@@ -90,7 +92,9 @@ class GPMQwen3Runtime(GPMVLMRuntime):
                 if self.child.process.poll() is not None:
                     self.log.seek(0, 2)
                     self.log.seek(max(0, self.log.tell() - 2000))
-                    return False, "Qwen3 server exited during startup: " + self.log.read().decode(errors="replace")
+                    return False, ("Qwen3 server exited during startup; check runtime DLLs, GPU driver, and model. "
+                                   "Run python setup_qwen3_runtime.py --repair if the runtime is incomplete. "
+                                   "Details: " + self.log.read().decode(errors="replace"))
                 try:
                     with urlopen(self.api_url + "/health", timeout=2) as response:
                         if json.load(response).get("status") == "ok":

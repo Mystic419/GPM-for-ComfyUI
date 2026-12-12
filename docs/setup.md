@@ -38,6 +38,21 @@
   - `GPM_LLAMA_INSTALL_MODE=cuda`
   - `GPM_LLAMA_INSTALL_MODE=cuda-build` (advanced opt-in local CUDA source build)
 
+### Qwen3-VL and Qwen3.5 isolated runtime
+
+These models (including MOSS scans) require a separate llama.cpp server; Qwen2.5-VL continues to use `llama-cpp-python`. Manager runs `install.py`, which checks the existing server and, for supported Windows x64 NVIDIA systems, downloads the pinned official b12843 CUDA 13.5 server and CUDA libraries (about 630 MB). Downloads are checksum-verified and staged; GPM tests that the server detects a CUDA device before installing. A working runtime is retained. Automatic setup is restricted to detected compute 8.6 and 12.0 GPUs with NVIDIA driver 580 or newer. RTX 5070 was tested manually; automated CUDA 13 installation and a Qwen3.5 4B MOSS scan were tested on an RTX 3060. Other GPUs and CPU-only systems require manual setup. A driver that meets the minimum may still have compatibility limitations.
+
+To install or repair later, open a terminal in the GPM folder and run the following with **the Python executable used by ComfyUI**:
+
+```powershell
+python .\setup_qwen3_runtime.py
+python .\setup_qwen3_runtime.py --repair
+```
+
+Use the second command only if the first reports an incomplete existing runtime. The repair preserves an existing runtime until the replacement has been verified. If custom `GPM_QWEN3_SERVER` or `GPM_QWEN3_CUDA_DIR` paths are set, GPM reports their status and will not replace them. To skip automatic installation set `GPM_QWEN3_AUTO_INSTALL=0` before installing; the explicit script remains available. Runtime download failures do not change the existing Qwen2.5 setup.
+
+For manual setup, download the Windows x64 CUDA 13.5 server and matching CUDA DLL archive from [llama.cpp b12843](https://github.com/ggml-org/llama.cpp/releases/tag/b12843). Extract the server into `qwen3_runtime/runtime/` and CUDA DLLs into `qwen3_runtime/cuda/`, then restart ComfyUI. Alternatively, set `GPM_QWEN3_SERVER` to your server executable and `GPM_QWEN3_CUDA_DIR` to its matching DLL directory before launching ComfyUI. See the installer output for missing files, failed startup, driver, or unsupported-hardware details.
+
 ### Maintainer wheel build helper (Windows CUDA)
 - `scripts/build_llama_cpp_wheel.ps1` is maintainer/developer-only tooling for building a local `llama-cpp-python` wheel.
 - Normal users should install GPM through ComfyUI Manager and use the regular `install.py` flow.
@@ -191,9 +206,9 @@ pytest
 ## Notes
 - VLM presets are stored globally in `gpm_vlm_presets.json` beside the node files and auto-created with read-only built-ins (`SDXL`, `Pony`, `Natural Language`) if missing.
 - Backend prompt-presets manager for upcoming editor integration is implemented in `gpm_vlm_prompt_presets.py` and stores user presets under `ComfyUI/user/default/GPM/vlm_prompt_presets.json` when ComfyUI user paths are available (safe fallback path is used outside ComfyUI runtime).
-- Internal scanner correctness is currently validated for `Qwen2.5-VL` only (with a vision-capable `llama-cpp-python` build).
+- Qwen2.5-VL uses the separate `llama-cpp-python` runtime; Qwen3-VL and Qwen3.5 use the isolated server described above.
 - Internal folder scans keep the VLM loaded in one worker for the full requested scan. A parent-side watchdog observes JSON sidecar progress rather than exposing a guessed whole-folder timeout: once output begins, no new sidecar for roughly three normal output intervals (minimum 12 seconds) is treated as a stalled image. The stalled image is deferred for that run and remains eligible for a later `SKIP_EXISTING` rescan.
-- Other internal multimodal families may still load, but are blocked from scan execution until validated for correctness in GPM.
+- Other internal multimodal families are not supported for scan execution.
 - Scanner prompt tuning/model-family prompt refinement is separate future work; install flow only manages dependency readiness.
 - Browser prompt text areas are editable; edits affect node output for the current workflow run.
 - Use `Save to JSON` to persist current active-profile prompt text to the selected image sibling JSON (`*.json`).
